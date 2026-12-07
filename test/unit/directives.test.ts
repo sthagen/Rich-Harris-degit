@@ -2,7 +2,7 @@
 import assert from 'node:assert';
 import fs from 'node:fs';
 import path from 'node:path';
-import { afterEach, describe, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { applyDirectives, type DirectiveContext } from '../../src/operations/directives.js';
 import type { Directive } from '../../src/domain/types.js';
 
@@ -41,6 +41,20 @@ type CloneDirectiveCtx = {
 	createChild: ReturnType<typeof makeDispatcher>['createChild'];
 	childClone: ReturnType<typeof vi.fn>;
 };
+
+type SearchReplaceCtx = { root: string; dest: string } & ReturnType<typeof makeDispatcher>;
+
+async function withSearchReplace<T>(run: (ctx: SearchReplaceCtx) => Promise<T>): Promise<T> {
+	const root = makeTempWorkspace('search-replace-');
+	const dest = path.join(root, 'dest');
+	const dispatcher = makeDispatcher();
+	fs.mkdirSync(dest, { recursive: true });
+	try {
+		return await run({ root, dest, ...dispatcher });
+	} finally {
+		fs.rmSync(root, { force: true, recursive: true });
+	}
+}
 
 async function withCloneDirective<T>(
 	prefix: string,
@@ -148,21 +162,103 @@ describe('directives', () => {
 				fs.readFileSync(path.join(dest, 'README.md'), 'utf8'),
 				'hello degit\ndegit!\n',
 			);
-			assert.equal(infos.length, 1);
-			assert.match(infos[0], /replaced content in .*README\.md/u);
+			assert.equal(infos.length, 2);
+			assert.match(infos[0], /reading env var.*PROJECT_NAME/u);
+			assert.match(infos[1], /replaced content in .*README\.md/u);
 			assert.deepEqual(warnings, []);
 		} finally {
 			fs.rmSync(root, { force: true, recursive: true });
 		}
 	});
 
-	it('warns and skips missing files when the target path does not exist', async () => {
+	it('emits an info event naming the env var when the replacement is defined', async () => {
 		const root = makeTempWorkspace('search-replace-');
 		const dest = path.join(root, 'dest');
-		const { context, createChild, warnings } = makeDispatcher();
+		const { context, createChild, infos } = makeDispatcher();
 
 		try {
 			fs.mkdirSync(dest, { recursive: true });
+			fs.writeFileSync(path.join(dest, 'a.txt'), 'x\n');
+			process.env.PROJECT_NAME = 'degit';
+
+			await applyDirectives(
+				context,
+				[
+					{
+						action: 'search_replace',
+						files: 'a.txt',
+						pattern: 'x',
+						replacement: 'PROJECT_NAME',
+					},
+				],
+				dest,
+				createChild,
+			);
+
+			assert.match(infos[0], /search_replace reading env var.*PROJECT_NAME/u);
+		} finally {
+			fs.rmSync(root, { force: true, recursive: true });
+		}
+	});
+
+	it('warns and skips files larger than 10MB when the file exceeds the size cap', async () => {
+		await withSearchReplace(async ({ context, createChild, dest, warnings }) => {
+			const big = path.join(dest, 'big.txt');
+			const handle = fs.openSync(big, 'w');
+			fs.ftruncateSync(handle, 11 * 1024 * 1024);
+			fs.closeSync(handle);
+			process.env.PROJECT_NAME = 'degit';
+
+			await applyDirectives(
+				context,
+				[
+					{
+						action: 'search_replace',
+						files: 'big.txt',
+						pattern: 'x',
+						replacement: 'PROJECT_NAME',
+					},
+				],
+				dest,
+				createChild,
+			);
+
+			assert.equal(warnings.length, 1);
+			assert.match(warnings[0], /too large for search_replace, skipping/u);
+			assert.match(warnings[0], /big\.txt/u);
+		});
+	});
+
+	it('warns and skips files when the pattern causes catastrophic backtracking', async () => {
+		await withSearchReplace(async ({ context, createChild, dest, warnings }) => {
+			fs.writeFileSync(path.join(dest, 'evil.txt'), `${'a'.repeat(35)}!`);
+			process.env.PROJECT_NAME = 'degit';
+
+			await applyDirectives(
+				context,
+				[
+					{
+						action: 'search_replace',
+						files: 'evil.txt',
+						pattern: '(a+)+$',
+						replacement: 'PROJECT_NAME',
+					},
+				],
+				dest,
+				createChild,
+			);
+
+			assert.equal(warnings.length, 1);
+			assert.match(warnings[0], /timed out on .*evil\.txt.*, skipping/u);
+			assert.equal(
+				fs.readFileSync(path.join(dest, 'evil.txt'), 'utf8'),
+				`${'a'.repeat(35)}!`,
+			);
+		});
+	}, 15_000);
+
+	it('warns and skips missing files when the target path does not exist', async () => {
+		await withSearchReplace(async ({ context, createChild, dest, warnings }) => {
 			process.env.PROJECT_NAME = 'degit';
 
 			await applyDirectives(
@@ -182,9 +278,7 @@ describe('directives', () => {
 			assert.equal(warnings.length, 1);
 			assert.match(warnings[0], /does not exist/u);
 			assert.match(warnings[0], /missing\.txt/u);
-		} finally {
-			fs.rmSync(root, { force: true, recursive: true });
-		}
+		});
 	});
 
 	it('warns and skips paths outside the destination when the target escapes the destination', async () => {
@@ -223,12 +317,7 @@ describe('directives', () => {
 	});
 
 	it('runs search_replace directives through the directive dispatcher when applyDirectives receives search_replace', async () => {
-		const root = makeTempWorkspace('search-replace-');
-		const dest = path.join(root, 'dest');
-		const { context, createChild, infos, warnings } = makeDispatcher();
-
-		try {
-			fs.mkdirSync(dest, { recursive: true });
+		await withSearchReplace(async ({ context, createChild, dest, infos, warnings }) => {
 			fs.writeFileSync(path.join(dest, 'package.json'), '{"name":"{{project_name}}"}\n');
 			process.env.PROJECT_NAME = 'degit';
 
@@ -251,11 +340,9 @@ describe('directives', () => {
 				'{"name":"degit"}\n',
 			);
 			assert.equal(createChild.mock.calls.length, 0);
-			assert.equal(infos.length, 1);
+			assert.equal(infos.length, 2);
 			assert.equal(warnings.length, 0);
-		} finally {
-			fs.rmSync(root, { force: true, recursive: true });
-		}
+		});
 	});
 
 	function runCloneDirective(files: string | string[]): Promise<string[] | undefined> {
@@ -289,10 +376,38 @@ describe('directives', () => {
 		assert.deepEqual(files, ['README.md']);
 	});
 
+	it('warns and continues cloning when directive nesting depth reaches five', async () => {
+		await withCloneDirective(
+			'clone-depth-',
+			async ({ dest, context, createChild, childClone }) => {
+				context.depth = 5;
+
+				await applyDirectives(
+					context,
+					[{ action: 'clone', src: 'user/repo' }],
+					dest,
+					createChild,
+				);
+
+				expect(context.warn).toHaveBeenCalledWith({
+					message: 'clone directive nesting depth 5 reached 5, continuing',
+				});
+				assert.equal(createChild.mock.calls[0][1].depth, 6);
+				assert.equal(childClone.mock.calls.length, 1);
+			},
+		);
+	});
+
 	it('inherits parent options when a clone directive builds a child', async () => {
 		await withCloneDirective('clone-options-', async ({ dest, context, createChild }) => {
 			fs.mkdirSync(dest, { recursive: true });
-			Object.assign(context, { cache: false, verbose: true });
+			Object.assign(context, {
+				actions: false,
+				allowEnv: ['PROJECT_NAME'],
+				cache: false,
+				srcChain: ['github.com/user/parent#HEAD'],
+				verbose: true,
+			});
 
 			await applyDirectives(
 				context,
@@ -302,16 +417,122 @@ describe('directives', () => {
 			);
 
 			const options = createChild.mock.calls[0][1] as {
+				actions?: boolean;
+				allowEnv?: string[];
 				cache?: boolean;
 				mode?: string;
+				srcChain?: string[];
 				verbose?: boolean;
 				force?: boolean;
 			};
+			assert.equal(options.actions, false);
+			assert.deepEqual(options.allowEnv, ['PROJECT_NAME']);
 			assert.equal(options.cache, false);
 			assert.equal(options.mode, undefined);
+			assert.deepEqual(options.srcChain, ['github.com/user/parent#HEAD']);
 			assert.equal(options.verbose, true);
 			assert.equal(options.force, true);
 		});
+	});
+
+	it('rejects a clone directive when its source is already in the clone chain', async () => {
+		await withCloneDirective(
+			'clone-cycle-',
+			async ({ dest, context, createChild, childClone }) => {
+				context.srcChain = ['github.com/user/repo#HEAD'];
+
+				await assert.rejects(
+					applyDirectives(
+						context,
+						[{ action: 'clone', src: 'user/repo' }],
+						dest,
+						createChild,
+					),
+					(err: any) => err?.code === 'CLONE_CYCLE',
+				);
+
+				assert.equal(childClone.mock.calls.length, 0);
+			},
+		);
+	});
+
+	it('rejects a clone directive when an aliased source resolves into the clone chain', async () => {
+		await withCloneDirective(
+			'clone-cycle-alias-',
+			async ({ dest, context, createChild, childClone }) => {
+				context.aliases = { myRepo: 'github:user/repo#HEAD' };
+				context.srcChain = ['github.com/user/repo#HEAD'];
+
+				await assert.rejects(
+					applyDirectives(
+						context,
+						[{ action: 'clone', src: 'myRepo' }],
+						dest,
+						createChild,
+					),
+					(err: any) => err?.code === 'CLONE_CYCLE',
+				);
+
+				assert.equal(childClone.mock.calls.length, 0);
+			},
+		);
+	});
+
+	it('allows a clone directive when its source differs only by ref from the chain', async () => {
+		await withCloneDirective(
+			'clone-chain-ok-',
+			async ({ dest, context, createChild, childClone }) => {
+				context.srcChain = ['github.com/user/repo#main'];
+
+				await applyDirectives(
+					context,
+					[{ action: 'clone', src: 'user/repo#dev' }],
+					dest,
+					createChild,
+				);
+
+				assert.equal(childClone.mock.calls.length, 1);
+			},
+		);
+	});
+
+	it('allows a clone directive when the same repo path lives on a different GitLab host', async () => {
+		await withCloneDirective(
+			'clone-chain-host-',
+			async ({ dest, context, createChild, childClone }) => {
+				context.srcChain = ['a.example/team/template#HEAD'];
+
+				await applyDirectives(
+					context,
+					[{ action: 'clone', src: 'gitlab://b.example/team/template' }],
+					dest,
+					createChild,
+				);
+
+				assert.equal(childClone.mock.calls.length, 1);
+			},
+		);
+	});
+
+	it('rejects a clone directive when the same GitLab host and path is already in the chain', async () => {
+		await withCloneDirective(
+			'clone-cycle-host-',
+			async ({ dest, context, createChild, childClone }) => {
+				context.srcChain = ['b.example/team/template#HEAD'];
+
+				await assert.rejects(
+					applyDirectives(
+						context,
+						[{ action: 'clone', src: 'gitlab://b.example/team/template' }],
+						dest,
+						createChild,
+					),
+					(err: any) => err?.code === 'CLONE_CYCLE',
+				);
+
+				assert.equal(childClone.mock.calls.length, 0);
+			},
+		);
 	});
 
 	it('does not stash when the destination does not exist', async () => {
@@ -579,6 +800,105 @@ describe('directives', () => {
 				assertNoStash(root, context);
 			},
 		);
+	});
+
+	it('warns and skips search_replace when the env var is not in the allow-list', async () => {
+		await withSearchReplace(async ({ context, createChild, dest, warnings }) => {
+			fs.writeFileSync(path.join(dest, 'a.txt'), '{{project_name}}\n');
+			Object.assign(context, { allowEnv: ['OTHER_VAR'] });
+			process.env.PROJECT_NAME = 'degit';
+
+			await applyDirectives(
+				context,
+				[
+					{
+						action: 'search_replace',
+						files: 'a.txt',
+						pattern: '\\{\\{project_name\\}\\}',
+						replacement: 'PROJECT_NAME',
+					},
+				],
+				dest,
+				createChild,
+			);
+
+			assert.equal(fs.readFileSync(path.join(dest, 'a.txt'), 'utf8'), '{{project_name}}\n');
+			assert.equal(warnings.length, 1);
+			assert.match(warnings[0], /not in --allow-env/u);
+			assert.match(warnings[0], /PROJECT_NAME/u);
+		});
+	});
+
+	it('runs search_replace when the env var is in the allow-list', async () => {
+		await withSearchReplace(async ({ context, createChild, dest, warnings }) => {
+			fs.writeFileSync(path.join(dest, 'a.txt'), '{{project_name}}\n');
+			Object.assign(context, { allowEnv: ['PROJECT_NAME'] });
+			process.env.PROJECT_NAME = 'degit';
+
+			await applyDirectives(
+				context,
+				[
+					{
+						action: 'search_replace',
+						files: 'a.txt',
+						pattern: '\\{\\{project_name\\}\\}',
+						replacement: 'PROJECT_NAME',
+					},
+				],
+				dest,
+				createChild,
+			);
+
+			assert.equal(fs.readFileSync(path.join(dest, 'a.txt'), 'utf8'), 'degit\n');
+			assert.deepEqual(warnings, []);
+		});
+	});
+
+	it('warns when search_replace reads an env var whose name looks like a secret', async () => {
+		await withSearchReplace(async ({ context, createChild, dest, warnings }) => {
+			fs.writeFileSync(path.join(dest, 'a.txt'), 'x\n');
+			process.env.UNIT_TEST_NPM_TOKEN = 'shh';
+
+			try {
+				await applyDirectives(
+					context,
+					[
+						{
+							action: 'search_replace',
+							files: 'a.txt',
+							pattern: 'x',
+							replacement: 'UNIT_TEST_NPM_TOKEN',
+						},
+					],
+					dest,
+					createChild,
+				);
+			} finally {
+				delete process.env.UNIT_TEST_NPM_TOKEN;
+			}
+
+			assert.equal(warnings.length, 1);
+			assert.match(warnings[0], /looks like a secret/u);
+			assert.match(warnings[0], /UNIT_TEST_NPM_TOKEN/u);
+		});
+	});
+
+	it('warns when a directive lists more than one thousand files', async () => {
+		await withSearchReplace(async ({ context, createChild, dest, warnings }) => {
+			await applyDirectives(
+				context,
+				[
+					{
+						action: 'remove',
+						files: Array.from({ length: 1001 }, (_v, i) => `f${i}`),
+					},
+				],
+				dest,
+				createChild,
+			);
+
+			assert.match(warnings[0], /lists 1001 files/u);
+		});
 	});
 });
 /* eslint-enable max-lines-per-function */
